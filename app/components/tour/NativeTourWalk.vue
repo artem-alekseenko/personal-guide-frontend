@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch } from "vue";
+import { computed, shallowRef, watch } from "vue";
 import type { ICreatedTour } from "~/types";
 import { useNativeWalkPresentation } from "~/composables/tour/useNativeWalkPresentation";
 import { useNativeWalk } from "~/composables/tour/useNativeWalk";
@@ -46,6 +46,27 @@ const blocked = computed(
     walk.generationChanged.value ||
     !!view.value?.finished,
 );
+const passage = computed(
+  () => view.value?.active_delivery?.text || walk.lastText.value,
+);
+const passageUnverified = computed(() =>
+  view.value?.active_delivery
+    ? view.value.active_delivery.evidence_status === "unverified"
+    : walk.lastUnverified.value,
+);
+const pendingPassage = shallowRef<{ text: string; unverified: boolean } | null>(
+  null,
+);
+const displayedPassage = computed(
+  () =>
+    pendingPassage.value ?? {
+      text:
+        passage.value ||
+        props.tour.description?.trim() ||
+        t("nativeWalk.overview"),
+      unverified: !!passage.value && passageUnverified.value,
+    },
+);
 const highlights = computed(() => {
   const covered = new Set(
     knowledge.value?.coverage
@@ -91,20 +112,6 @@ watch(
     if (finished) emit("finished");
   },
   { immediate: true },
-);
-watch(
-  () =>
-    inWalk.value && walk.audioUnavailable.value
-      ? view.value?.active_delivery?.text
-      : undefined,
-  (passage) => {
-    if (passage)
-      notifications.showInfo({
-        title: t("nativeWalk.guidePassage"),
-        message: passage,
-        autoClose: false,
-      });
-  },
 );
 watch(
   () =>
@@ -157,8 +164,25 @@ async function safely(action: () => unknown) {
 async function requestPassage(action: () => Promise<void>) {
   await safely(action);
   const status = walk.stepStatus.value;
-  if (status && status !== "locating")
+  if (status && status !== locationStatus.value)
     toast.showInfo(t(`nativeWalk.stepStatus.${status}`));
+}
+const locationStatus = computed(() => {
+  const status = walk.stepStatus.value;
+  return status === "locating" ||
+    status === "off_route" ||
+    status?.startsWith("location_")
+    ? status
+    : null;
+});
+async function requestNextStep() {
+  if (pendingPassage.value) return;
+  pendingPassage.value = displayedPassage.value;
+  try {
+    await requestPassage(walk.nextStep);
+  } finally {
+    pendingPassage.value = null;
+  }
 }
 </script>
 <template>
@@ -260,6 +284,41 @@ async function requestPassage(action: () => Promise<void>) {
         :simulation-point="position.point.value"
         @move="position.move"
       />
+      <article
+        v-if="view.started"
+        class="pg-surface grid gap-2"
+        aria-live="polite"
+      >
+        <p v-if="displayedPassage.unverified" class="text-warning text-sm">
+          {{ $t("nativeWalk.unverified") }}
+        </p>
+        <p
+          v-if="
+            walk.passageStatus.value &&
+            (walk.passageStatus.value !== 'preparing' || !pendingPassage)
+          "
+          class="text-muted text-sm"
+          role="status"
+        >
+          {{ $t(`nativeWalk.passageStatus.${walk.passageStatus.value}`) }}
+        </p>
+        <p class="leading-relaxed whitespace-pre-wrap">
+          {{ displayedPassage.text }}
+        </p>
+        <p
+          v-if="walk.quietSeconds.value"
+          class="text-muted text-sm tabular-nums"
+          role="timer"
+          aria-live="off"
+        >
+          {{
+            $t("nativeWalk.lookAround", { seconds: walk.quietSeconds.value })
+          }}
+        </p>
+        <p v-else-if="locationStatus" class="text-muted text-sm" role="status">
+          {{ $t(`nativeWalk.stepStatus.${locationStatus}`) }}
+        </p>
+      </article>
       <PGButton
         v-if="!view.started && !view.finished"
         :disabled="blocked"
@@ -272,7 +331,9 @@ async function requestPassage(action: () => Promise<void>) {
         v-if="!view.finished"
         :view="view"
         :blocked="blocked"
-        @next="requestPassage(walk.nextStep)"
+        :next-pending="!!pendingPassage"
+        :finish-blocked="!walk.canControl.value || walk.uncertain.value"
+        @next="requestNextStep"
         @ask="
           (question) => requestPassage(() => walk.explicit('ASK', { question }))
         "

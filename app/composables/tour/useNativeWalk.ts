@@ -2,6 +2,7 @@ import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from "vue";
 import { useNativeWalkStore } from "~/stores/nativeWalkStore";
 import { useGeolocationStore } from "~/stores/geolocationStore";
 import { useUserStore } from "~/stores/userStore";
+import { isWalkPassagePendingCode } from "#shared/utils/nativeWalkPending";
 import type {
   WalkAction,
   WalkRequest,
@@ -11,6 +12,32 @@ import type {
 } from "#shared/types/nativeWalk";
 
 import type { NativeWalkPositionSource } from "./useNativeWalkPosition";
+
+const PASSAGE_RETRY_INITIAL_DELAY = 2000;
+const PASSAGE_RETRY_MAX_DELAY = 20_000;
+const PASSAGE_WAIT_LIMIT = 330_000;
+
+function walkError(error: unknown) {
+  const failure = error as {
+    statusCode?: number;
+    status?: number;
+    data?: {
+      code?: string;
+      detail?: string;
+      data?: { code?: string; detail?: string };
+    };
+    message?: string;
+  };
+  return {
+    status: failure?.statusCode ?? failure?.status,
+    code: failure?.data?.data?.code ?? failure?.data?.code,
+    detail:
+      failure?.data?.data?.detail ??
+      failure?.data?.detail ??
+      failure?.message ??
+      "",
+  };
+}
 
 /** Owns the only v3 speech scheduler; legacy playback is never mounted beside it. */
 export function useNativeWalk(
@@ -38,6 +65,7 @@ export function useNativeWalk(
     | "no_story"
     | "no_local_research"
     | "no_answer"
+    | "passage_wait_timeout"
     | null
   >(null);
   function usableLocation() {
@@ -67,6 +95,7 @@ export function useNativeWalk(
       return "location_stale" as const;
     return "location_unconfirmed" as const;
   }
+  const passageStatus = shallowRef<"researching" | "preparing" | null>(null);
   const audioUnavailable = shallowRef(false);
   const rendering = shallowRef(false);
   const playing = shallowRef(false);
@@ -74,13 +103,17 @@ export function useNativeWalk(
   const locallyPaused = shallowRef(true);
   const lastText = shallowRef("");
   const lastUnverified = shallowRef(false);
+  const quietUntil = shallowRef<number | null>(null);
+  const quietSeconds = shallowRef(0);
   const generationChanged = shallowRef(false);
   const advancing = shallowRef(false);
   let flow: Promise<unknown> = Promise.resolve();
   let queued = 0;
   const foregroundPending = shallowRef(0);
   let observationQueued = false;
+  let finishing = false;
   let readingTimer: ReturnType<typeof setTimeout> | undefined;
+  let cancelPassageWait: (() => void) | undefined;
   let alive = true;
   let playbackEpoch = 0;
   let mediaControl: { deliveryId: string; from: number; to: number } | null =
@@ -352,19 +385,101 @@ export function useNativeWalk(
       }
     }
   }
+  function waitForPassageRetry(delay: number) {
+    const signal = lockRequest.signal;
+    if (signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(done, delay);
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        cancelPassageWait = undefined;
+        resolve();
+      }
+      cancelPassageWait = done;
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+  async function sendPassage(
+    action: "CONTINUE" | "ACTIVATE",
+    fields: Partial<WalkRequest>,
+  ) {
+    const request = {
+      ...fields,
+      operation_id: fields.operation_id ?? crypto.randomUUID(),
+    };
+    const controlRevision = view.value?.control_revision;
+    const deadline = Date.now() + PASSAGE_WAIT_LIMIT;
+    let retryDelay = PASSAGE_RETRY_INITIAL_DELAY;
+    const stillCurrent = () =>
+      current() &&
+      canControl.value &&
+      !finishing &&
+      !locallyPaused.value &&
+      !view.value?.paused &&
+      !view.value?.finished &&
+      view.value?.control_revision === controlRevision;
+
+    try {
+      while (stillCurrent() && Date.now() < deadline) {
+        try {
+          const response = await store.send(action, request);
+          return stillCurrent() ? response : null;
+        } catch (error) {
+          if (!stillCurrent()) return null;
+          const { status, code, detail } = walkError(error);
+          const pending = isWalkPassagePendingCode(code);
+          const legacyPending =
+            !pending &&
+            (detail === "A guide passage is already being prepared" ||
+              detail === "This guide passage is still being prepared");
+          if (status !== 409 || !(pending || legacyPending)) throw error;
+          const refreshRequired = code === "walk_location_refresh_required";
+          passageStatus.value =
+            code === "walk_research_pending" ? "researching" : "preparing";
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          if (!refreshRequired) {
+            await waitForPassageRetry(Math.min(retryDelay, remaining));
+            retryDelay = Math.min(retryDelay * 2, PASSAGE_RETRY_MAX_DELAY);
+            continue;
+          }
+          const previousObservation = lastGpsTimestamp;
+          await gps.refresh();
+          if (!stillCurrent()) return null;
+          await observeNow(false);
+          if (!stillCurrent()) return null;
+          if (previousObservation === lastGpsTimestamp || !usableLocation()) {
+            stepStatus.value = explainLocation();
+            return null;
+          }
+        }
+      }
+      if (stillCurrent()) stepStatus.value = "passage_wait_timeout";
+      return null;
+    } finally {
+      passageStatus.value = null;
+    }
+  }
+
   async function run(action: WalkAction, fields: Partial<WalkRequest> = {}) {
     if (!current() || !canControl.value) return null;
     try {
       failed.value = false;
-      const response = await store.send(action, fields);
-      if (!current()) return null;
-      if (response.offered_delivery) {
+      const response = await (action === "CONTINUE" || action === "ACTIVATE"
+        ? sendPassage(action, fields)
+        : store.send(action, fields));
+      if (!current() || !response) return null;
+      if (
+        response.offered_delivery &&
+        response.offered_delivery.id === view.value?.active_delivery?.id
+      ) {
         stepStatus.value = null;
         lastText.value = response.offered_delivery.text;
         lastUnverified.value =
           response.offered_delivery.evidence_status === "unverified";
         // Media rendering must not hold the stepping queue or block Finish.
-        void playDelivery(response.offered_delivery);
+        if (!finishing) void playDelivery(response.offered_delivery);
       }
       return response;
     } catch (error) {
@@ -376,10 +491,14 @@ export function useNativeWalk(
     const eligible = response.eligible_action;
     if (
       !eligible ||
+      finishing ||
       !current() ||
       !canControl.value ||
       store.uncertain ||
       locallyPaused.value ||
+      response.control_revision !== view.value?.control_revision ||
+      response.revision < view.value.revision ||
+      !!response.quiet_until ||
       response.paused ||
       response.finished ||
       response.active_delivery ||
@@ -387,13 +506,18 @@ export function useNativeWalk(
       locationKey() !== lastGpsTimestamp
     )
       return;
-    await run("ACTIVATE", {
-      operation_id: eligible.operation_id,
-      eligible_action_id: eligible.id,
-    });
+    if (eligible.operation_id.startsWith("research:")) {
+      await run("CONTINUE", { operation_id: eligible.operation_id });
+    } else {
+      await run("ACTIVATE", {
+        operation_id: eligible.operation_id,
+        eligible_action_id: eligible.id,
+      });
+    }
   }
   async function observeNow(activate = true) {
     if (
+      finishing ||
       !current() ||
       !canControl.value ||
       store.uncertain ||
@@ -439,7 +563,87 @@ export function useNativeWalk(
       observationQueued = false;
     }
   }
+
+  watch(view, (next, previous) => {
+    if (
+      !next?.started ||
+      next.paused ||
+      next.finished ||
+      next.active_delivery
+    ) {
+      quietUntil.value = null;
+      return;
+    }
+    // A GET at expiry omits the deadline without advancing the session.
+    // Keep the pending observation until a mutation or a new wait replaces it.
+    if (
+      !next.quiet_until &&
+      next.revision === previous?.revision &&
+      quietUntil.value !== null &&
+      quietUntil.value <= Date.now()
+    )
+      return;
+    quietUntil.value = next.quiet_until ? Date.parse(next.quiet_until) : null;
+  });
+  const canResumeStory = computed(
+    () =>
+      canControl.value &&
+      !locallyPaused.value &&
+      !uncertain.value &&
+      view.value?.scheduling_mode === "automatic" &&
+      (view.value.position_mode ?? "gps") === (gps.mode ?? "gps"),
+  );
+  watch(
+    [
+      () => quietUntil.value,
+      canResumeStory,
+      () => view.value?.control_revision,
+      () => gps.mode,
+    ],
+    ([deadline, automatic], _, onCleanup) => {
+      quietSeconds.value = 0;
+      if (!deadline || deadline <= Date.now()) return;
+      let cancelled = false;
+      let timeout: ReturnType<typeof setTimeout>;
+      onCleanup(() => {
+        cancelled = true;
+        clearTimeout(timeout);
+      });
+      async function wake() {
+        if (cancelled || finishing || !canResumeStory.value) return;
+        const previous = locationKey();
+        try {
+          await gps.refresh();
+        } catch {
+          if (!cancelled) stepStatus.value = "location_required";
+          return;
+        }
+        if (cancelled || finishing || !canResumeStory.value) return;
+        if (locationKey() === previous || !gps.recordedAt || gps.error) {
+          stepStatus.value = explainLocation();
+          return;
+        }
+        await observeNow();
+        if (current() && !view.value?.active_delivery && !usableLocation())
+          stepStatus.value = explainLocation();
+      }
+      const tick = () => {
+        const remaining = deadline - Date.now();
+        quietSeconds.value = Math.max(0, Math.ceil(remaining / 1000));
+        if (remaining > 0) {
+          timeout = setTimeout(tick, remaining % 1000 || 1000);
+        } else if (automatic) {
+          void serialize(wake, true).catch(() => {
+            if (current()) failed.value = true;
+          });
+        }
+      };
+      tick();
+    },
+  );
+
   async function nextPassage() {
+    if (finishing) return;
     stepStatus.value = null;
     locallyPaused.value = false;
     if (view.value?.paused) await run("RESUME");
@@ -453,12 +657,18 @@ export function useNativeWalk(
       if (!current() || !canControl.value) return;
       await observeNow(false);
     }
+    if (finishing) return;
     if (active && view.value?.active_delivery?.id === active.id)
       await acknowledge("completed", active.id);
     if (view.value?.finished) {
       stepStatus.value = null;
       return;
     }
+    if (
+      view.value?.quiet_until &&
+      Date.parse(view.value.quiet_until) > Date.now()
+    )
+      return;
     // A fresh precise position is required; never substitute the route origin.
     if (!usableLocation()) {
       stepStatus.value = explainLocation();
@@ -467,6 +677,7 @@ export function useNativeWalk(
     const response = await run("CONTINUE");
     if (
       response &&
+      !response.quiet_until &&
       !response.offered_delivery &&
       !response.active_delivery &&
       !response.finished
@@ -477,11 +688,14 @@ export function useNativeWalk(
           : "no_story";
   }
   async function start() {
+    let firstPassage: Promise<void> | undefined;
     await serialize(async () => {
       locallyPaused.value = false;
-      await run("START");
-      await nextPassage();
+      const started = await run("START");
+      if (started?.started && !started.finished)
+        firstPassage = serialize(nextPassage, true);
     });
+    await firstPassage;
   }
   async function reopen() {
     await serialize(async () => {
@@ -505,6 +719,7 @@ export function useNativeWalk(
   }
   async function pause() {
     pauseLocal();
+    cancelPassageWait?.();
     await run("PAUSE");
   }
   async function resume() {
@@ -557,10 +772,17 @@ export function useNativeWalk(
     if (delivery) await acknowledge("interrupted", delivery.id);
   }
   async function finish() {
+    if (finishing) return;
+    finishing = true;
+    cancelPassageWait?.();
     clearAudio();
-    await serialize(async () => {
-      await run("FINISH");
-    });
+    try {
+      await serialize(async () => {
+        await run("FINISH");
+      });
+    } finally {
+      finishing = false;
+    }
   }
   async function readCompleted() {
     const delivery = view.value?.active_delivery;
@@ -604,22 +826,12 @@ export function useNativeWalk(
   }
 
   function recordReadFailure(error: unknown) {
-    const failure = error as {
-      statusCode?: number;
-      status?: number;
-      data?: { detail?: string; data?: { detail?: string } };
-      message?: string;
-    };
-    const detail =
-      failure.data?.data?.detail ??
-      failure.data?.detail ??
-      failure.message ??
-      "";
+    const { status, detail } = walkError(error);
     // Only this explicit preparation state is retryable readiness. Other 409s,
     // unavailable packages and infrastructure errors remain real failures.
     preparing.value =
       !view.value &&
-      (failure.statusCode ?? failure.status) === 409 &&
+      status === 409 &&
       detail.includes("Walking research is not yet published");
     failed.value = !preparing.value;
     if (detail.includes("generation changed")) {
@@ -737,6 +949,8 @@ export function useNativeWalk(
     failed,
     preparing,
     stepStatus,
+    quietSeconds,
+    passageStatus,
     playing,
     rendering,
     audioUnavailable,

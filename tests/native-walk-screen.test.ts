@@ -4,6 +4,7 @@ import type { User } from "firebase/auth";
 import { useUserStore } from "../app/stores/userStore";
 import { useNativeWalkStore } from "../app/stores/nativeWalkStore";
 import NativeTourWalk from "../app/components/tour/NativeTourWalk.vue";
+import NativeWalkControls from "../app/components/tour/NativeWalkControls.vue";
 import { findAll, mount, type TestNode } from "./helpers/render";
 
 // This renderer has no DOM inputs. Exercise the real view/store lifecycle;
@@ -103,6 +104,42 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it("shows elapsed seconds only while Next step is loading", async () => {
+  vi.useFakeTimers();
+  const app = mount(
+    NativeWalkControls,
+    { view: { ...view, started: true }, blocked: false, nextPending: false },
+    {
+      PGButton: defineComponent({
+        setup:
+          (_props, { slots }) =>
+          () =>
+            h("button", slots.default?.()),
+      }),
+    },
+    (key, params?: { seconds: number }) =>
+      params ? `${key} ${params.seconds}s` : key,
+  );
+  try {
+    expect(text(app.root)).toContain("nativeWalk.nextStep");
+    app.props.nextPending = true;
+    await nextTick();
+    expect(text(app.root)).toContain("nativeWalk.preparingPassage 0s");
+    await vi.advanceTimersByTimeAsync(2200);
+    expect(text(app.root)).toContain("nativeWalk.preparingPassage 2s");
+    app.props.nextPending = false;
+    await nextTick();
+    expect(text(app.root)).toContain("nativeWalk.nextStep");
+    expect(vi.getTimerCount()).toBe(0);
+    app.props.nextPending = true;
+    await nextTick();
+    expect(text(app.root)).toContain("nativeWalk.preparingPassage 0s");
+  } finally {
+    app.unmount();
+    vi.useRealTimers();
+  }
+});
+
 it("opens a published walk without starting it and shows only walking controls", async () => {
   const response = Promise.withResolvers<typeof view>();
   const api = vi.fn((path: string, options?: { body?: { action: string } }) =>
@@ -199,21 +236,25 @@ it("opens a published walk without starting it and shows only walking controls",
     expect(text(app.root)).not.toContain("Prepared");
     expect(text(app.root)).not.toContain("nativeWalk.finish");
     expect(findAll(app.root, (n) => n.type === "textarea")).toHaveLength(1);
-    expect(api.mock.calls.every((call) => call.length === 1)).toBe(true);
+    expect(api.mock.calls.every(([, options]) => !options?.body)).toBe(true);
     const start = findAll(
       app.root,
       (n) => n.type === "button" && text(n).includes("nativeWalk.start"),
     )[0];
     expect(start).toBeDefined();
     expect(start!.props.disabled).toBe(false);
-    expect(api.mock.calls.every((call) => call.length === 1)).toBe(true);
+    expect(api.mock.calls.every(([, options]) => !options?.body)).toBe(true);
     expect(text(app.root)).not.toContain("nativeWalk.automatic");
     expect(text(app.root)).not.toContain("nativeWalk.finish");
     start!.props.onClick();
     await flush();
     expect(app.props.walking).toBe(true);
     expect(text(app.root)).toContain("Map");
-    expect(text(app.root)).not.toContain("A walk along the river.");
+    const screen = text(app.root);
+    expect(screen).toContain("A walk along the river.");
+    expect(screen.indexOf("Map")).toBeLessThan(
+      screen.indexOf("A walk along the river."),
+    );
     expect(text(app.root)).toContain("nativeWalk.nextStep");
     expect(text(app.root)).toContain("nativeWalk.finish");
     expect(text(app.root)).not.toContain("nativeWalk.automatic");

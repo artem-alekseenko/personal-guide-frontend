@@ -41,7 +41,7 @@ describe("native walking operation boundaries (no audio execution)", () => {
     await controller.load();
     expect(write).not.toHaveBeenCalled();
     expect(controller.view?.started).toBe(false);
-    expect(controller.view?.context.geographic_subject_ids).toEqual([]);
+    expect(controller.view?.context?.geographic_subject_ids).toEqual([]);
   });
   it("retains the exact automatic operation key and payload after an uncertain failure", async () => {
     const write = vi

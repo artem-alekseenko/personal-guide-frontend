@@ -72,23 +72,41 @@ export interface WalkRequest {
   delivery_state?: "started" | "completed" | "interrupted";
   scheduling_mode?: "automatic" | "manual";
 }
-export interface WalkDelivery {
+interface WalkDeliveryState {
   id: string;
-  kind?: "story" | "transition";
-  subject_id: string | null;
-  text: string;
-  claim_ids: string[];
-  source_ids: string[];
-  unverified_claim_ids: string[];
   evidence_status: "verified" | "unverified" | "not_applicable";
   state: "offered" | "started";
-  created_at: string;
 }
-export interface WalkView {
+export interface WalkDelivery extends WalkDeliveryState {
+  text: string;
+  kind?: "story" | "transition";
+  subject_id?: string | null;
+  claim_ids?: string[];
+  source_ids?: string[];
+  unverified_claim_ids?: string[];
+  created_at?: string;
+}
+interface WalkProgress {
+  recorded_at: string;
+  point: WalkPoint;
+  reliable: boolean;
+  ambiguous: boolean;
+  reason: string | null;
+}
+export interface WalkInterestPoint {
+  id: string;
+  name: string;
+  point: WalkPoint;
+}
+export interface WalkDisplayResponse {
+  text: string | null;
+  progress: WalkProgress | null;
+  silence_reason: string | null;
+  interesting_points: WalkInterestPoint[];
+}
+interface WalkControlState {
   contract_version: 3;
-  session_id: string;
   generation_id: string;
-  route_id: string;
   route_revision: string;
   language: string;
   revision: number;
@@ -97,50 +115,37 @@ export interface WalkView {
   position_mode?: "gps" | "simulation";
   paused: boolean;
   started: boolean;
-  elapsed_active_seconds: number;
-  remaining_seconds: number;
-  progress: null | {
-    route_id: string;
-    route_revision: string;
-    recorded_at: string;
-    point: WalkPoint;
-    leg_index: number;
-    segment_id: string | null;
-    distance_meters: number;
-    furthest_meters: number;
-    cross_track_meters: number;
-    accuracy_meters: number;
-    reliable: boolean;
-    ambiguous: boolean;
-    completed: boolean;
-    reason: string | null;
+  finished: boolean;
+  quiet_until?: string | null;
+  eligible_action: null | {
+    id: string;
+    operation_id: string;
   };
-  context: {
+}
+export interface WalkControls extends WalkControlState {
+  position_mode: NonNullable<WalkControlState["position_mode"]>;
+  delivery: WalkDeliveryState | null;
+  offered: boolean;
+}
+export interface WalkView extends WalkControlState {
+  progress: WalkDisplayResponse["progress"];
+  silence_reason: WalkDisplayResponse["silence_reason"];
+  interesting_points?: WalkInterestPoint[];
+  active_delivery: WalkDelivery | null;
+  offered_delivery: WalkDelivery | null;
+  session_id?: string;
+  route_id?: string;
+  elapsed_active_seconds?: number;
+  remaining_seconds?: number;
+  context?: {
     geographic_subject_ids: string[];
     discussion_subject_id: string | null;
     eligible_claim_ids: string[];
     delivered_claim_ids: string[];
   };
-  eligible_action: null | {
-    id: string;
-    kind?: "story" | "transition";
-    operation_id: string;
-    generation_id: string;
-    route_revision: string;
-    language: string;
-    control_revision: number;
-    location_revision: number;
-    subject_id: string | null;
-    claim_ids: string[];
-    expires_at: string;
-  };
-  active_delivery: WalkDelivery | null;
-  offered_delivery: WalkDelivery | null;
-  research_gaps: { id: string; subject_id: string | null; reason: string }[];
+  research_gaps?: { id: string; subject_id: string | null; reason: string }[];
   continued_after_finish?: boolean;
-  finished: boolean;
-  completion_reason: string | null;
-  silence_reason: string | null;
+  completion_reason?: string | null;
 }
 export interface WalkKnowledge {
   generation_id: string;

@@ -787,6 +787,10 @@
     "reopen": "Continue tour",
     "extraTimeProgress": "{meters} of {total} metres along the route · Extra time",
     "simulationHint": "Click the map or drag the purple marker to move your simulated position. Next step and automatic guidance use this position.",
+    "passageStatus": {
+      "researching": "Researching this spot…",
+      "preparing": "Preparing the next passage…"
+    },
     "stepStatus": {
       "locating": "Updating your location…",
       "location_required": "Could not get your current location. Allow location access, then try Next step again.",
@@ -796,7 +800,8 @@
       "off_route": "Your location is outside this tour route. Return to the route to continue nearby stories.",
       "no_local_research": "There are no saved stories for this part of the route yet. Research coverage is incomplete here.",
       "no_story": "No further saved passages are available at this position right now. Move along the route for other stories.",
-      "no_answer": "Your guide has no answer from the available research. Try asking about a nearby place."
+      "no_answer": "Your guide has no answer from the available research. Try asking about a nearby place.",
+      "passage_wait_timeout": "Your guide is still preparing a passage. Try Next step again shortly."
     },
     "planTitle": "Where will you explore?",
     "routeDescription": "Choose your starting point and time. We’ll find a route for you.",
@@ -814,6 +819,8 @@
     "walkTitle": "Your tour",
     "walkControls": "Tour controls",
     "nextStep": "Next step",
+    "preparingPassage": "Preparing the next passage… {seconds}s",
+    "lookAround": "Time to look around · {seconds}s",
     "start": "Start tour",
     "continue": "Tell me about here",
     "more": "More about this subject",

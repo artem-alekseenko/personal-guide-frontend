@@ -1,8 +1,10 @@
 import { defineStore } from "pinia";
 import { computed, shallowRef } from "vue";
 import { NativeWalkController } from "~/utils/nativeWalkController";
+import { decodeNativeWalkResponse } from "~/utils/nativeWalkResponse";
 import type {
   WalkAction,
+  WalkDisplayResponse,
   WalkRequest,
   WalkView,
 } from "#shared/types/nativeWalk";
@@ -35,6 +37,45 @@ export const useNativeWalkStore = defineStore("nativeWalk", () => {
     const { $apiFetch } = useNuxtApp();
     const api = $apiFetch as typeof $fetch;
     const url = `/api/native-walk/${encodeURIComponent(tourId)}`;
+    async function exchange(body?: WalkRequest): Promise<WalkView> {
+      let controls: string | null = null;
+      const result = await api<
+        | WalkView
+        | WalkDisplayResponse
+        | {
+            operation_id: string;
+            status: string;
+            passage: unknown;
+          }
+      >(url, {
+        ...(body
+          ? {
+              method: "POST",
+              body,
+              retry: 0,
+              headers: {
+                "Idempotency-Key": body.operation_id,
+                "X-Tour-Contract-Version": "3",
+              },
+            }
+          : { cache: "no-store" }),
+        onResponse: ({ response }) => {
+          controls = response.headers.get("X-Walk-Controls");
+        },
+      });
+      // A completed operation can have no passage and no control snapshot.
+      if (
+        body &&
+        current() &&
+        result &&
+        "status" in result &&
+        result.operation_id === body.operation_id &&
+        result.status === "completed" &&
+        result.passage === null
+      )
+        return exchange();
+      return decodeNativeWalkResponse(result, controls);
+    }
     const current = () =>
       epoch === version && users.user?.uid === uid && mountingOwner === token;
     const update = () => {
@@ -44,17 +85,8 @@ export const useNativeWalkStore = defineStore("nativeWalk", () => {
     };
     controller = new NativeWalkController(
       {
-        read: () => api<WalkView>(url),
-        write: (body) =>
-          api<WalkView>(url, {
-            method: "POST",
-            body,
-            retry: 0,
-            headers: {
-              "Idempotency-Key": body.operation_id,
-              "X-Tour-Contract-Version": "3",
-            },
-          }),
+        read: () => exchange(),
+        write: exchange,
       },
       current,
       update,

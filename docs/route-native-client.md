@@ -28,6 +28,10 @@ LOCATION_UPDATE only after Start; automatic activation submits the supplied
 eligibility operation key and action ID. Each other operation gets a UUID and
 retains the exact body/key while its result is uncertain.
 
+While passage preparation returns a pending response, the client retries only
+the original POST. The delay starts at two seconds and doubles up to 20 seconds.
+A server request for a fresh location sends that observation before the retry.
+
 One Pinia controller owns mutations within a view; the browser Web Locks API
 excludes another tab or window from controlling the same account/tour. Without
 Web Locks the view is read-only. Reload recovers active text and delivery
@@ -40,9 +44,18 @@ Next step explicitly completes the displayed passage and requests another.
 If the position is missing, stale or rejected, it requests a fresh GPS fix first
 and explains location problems beside the controls. Backend silence gets its own
 message instead of leaving an apparently inactive Next step button.
-Automatic completion uses only the backend's next eligible action, and stops
-when none is offered. A fresh GPS observation can resume automatic guidance;
-location changes received during another request are coalesced to the latest fix.
+Automatic continuation uses only the backend's next eligible action.
+When completion returns a timezone-qualified `quiet_until`, the walking view
+keeps the last paragraph visible and counts down to the deadline. Next step
+respects the wait, and the visitor can still ask questions. A fresh observation
+can release the wait early if the server offers another action.
+
+At expiry, the controlling tab in an active automatic walk refreshes GPS or
+renews the selected simulated position. It sends `LOCATION_UPDATE` and checks
+the returned eligibility. A concurrent session read can drop the expired
+deadline without cancelling this observation. Manual scheduling only clears
+the countdown. Reloaded walks still require a visitor gesture to resume.
+Location changes received during another request are coalesced to the latest fix.
 Scheduling-only checkbox changes preserve current audio playback. Finish cancels
 local playback and reading timers before finishing the backend session.
 The walking page shows the map, GPS/Simulation selector, and tour name. Before

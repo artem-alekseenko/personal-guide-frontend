@@ -1,4 +1,4 @@
-import { getRouterParam, readBody, type H3Event } from "h3";
+import { getRouterParam, readBody, setResponseHeader, type H3Event } from "h3";
 import {
   ensureAuthHeaderOnPrivateApi,
   forwardAuthAndFetch,
@@ -12,8 +12,11 @@ export function forwardNativeWalk(
 ) {
   ensureAuthHeaderOnPrivateApi(event);
   const tour = encodeURIComponent(getRouterParam(event, "tourId")!);
-  return (async () =>
-    forwardAuthAndFetch(
+  const display = suffix === "";
+  if (display) setResponseHeader(event, "Cache-Control", "private, no-store");
+  return (async () => {
+    const body = method === "POST" ? await readBody(event) : undefined;
+    return forwardAuthAndFetch(
       event,
       serviceEndpoint(
         "PG_API_LIST_TOURS_URL",
@@ -23,8 +26,26 @@ export function forwardNativeWalk(
       {
         method,
         retry: 0,
-        ...(method === "POST" ? { body: await readBody(event) } : {}),
-        headers: { "X-Tour-Contract-Version": "3" },
+        ...(method === "POST" ? { body } : {}),
+        ...(display && body?.action === "CONTINUE" ? { timeout: 200_000 } : {}),
+        headers: {
+          "X-Tour-Contract-Version": "3",
+          ...(display ? { "X-Walk-Response": "display" } : {}),
+          ...(display && method === "POST"
+            ? { "X-Walk-Prepare": "async" }
+            : {}),
+        },
+        ...(display
+          ? {
+              onResponse: ({ response }) => {
+                if (!response.ok) return;
+                const controls = response.headers.get("X-Walk-Controls");
+                if (controls !== null)
+                  setResponseHeader(event, "X-Walk-Controls", controls);
+              },
+            }
+          : {}),
       },
-    ))();
+    );
+  })();
 }
